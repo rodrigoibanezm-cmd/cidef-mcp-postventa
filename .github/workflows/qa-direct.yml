@@ -1,0 +1,80 @@
+name: QA direct gateway contract
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  direct:
+    environment: QA
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Replay documented GET requests without MCP
+        shell: bash
+        env:
+          QA_URL: ${{ secrets.POSTVENTA_API_URL }}
+          QA_KEY: ${{ secrets.POSTVENTA_API_KEY }}
+        run: |
+          set -euo pipefail
+          # Only the documented QA endpoint. No production, no redirects, no RUTs.
+          if [[ "$QA_URL" != "https://testing.in-touchcrm.cl/api/cidef/bot/api_agendamiento.php" || -z "$QA_KEY" ]]; then
+            echo "QA configuration missing or unexpected endpoint"
+            exit 1
+          fi
+          tmp=$(mktemp)
+          trap 'rm -f "$tmp"' EXIT
+          failed=0
+
+          probe() {
+            local label="$1" op="$2" payload="$3" expected="$4" http
+            echo "TEST $label | GET $op | $payload"
+            if ! http=$(curl --silent --show-error --http1.1 --request GET \
+              --connect-timeout 10 --max-time 20 --max-filesize 2097152 \
+              --header "Authorization: $QA_KEY" \
+              --header 'Content-Type: application/json' \
+              --header 'Accept: application/json' \
+              --data-binary "$payload" \
+              --output "$tmp" --write-out '%{http_code}' "$QA_URL?op=$op"); then
+              echo "TRANSPORT_FAILED"
+              failed=1
+              return
+            fi
+            if [[ "$http" != 200 ]]; then
+              echo "HTTP $http"
+              failed=1
+              return
+            fi
+            if ! jq -e 'type == "object" or type == "array"' "$tmp" >/dev/null 2>&1; then
+              echo "HTTP 200 INVALID_JSON"
+              failed=1
+              return
+            fi
+            # Never print raw upstream bodies or credentials.
+            local summary
+            summary=$(jq -c --arg expected "$expected" '
+              (if type == "array" then . else [.] end) as $rows
+              | [$rows[] | objects | select(has("Codigo") and (.Nombre | type == "string"))] as $catalog
+              | {rows: ($rows|length), catalog_rows: ($catalog|length),
+                 estado_0: ([$rows[] | objects | select((.Estado|tostring) == "0")]|length),
+                 expected_code_present: any($catalog[]; (.Codigo|tostring) == $expected),
+                 catalog_codes: [$catalog[] | .Codigo | tostring | select(test("^[0-9]{1,8}$"))]}
+            ' "$tmp")
+            echo "HTTP 200 $summary"
+            if ! jq -e '.catalog_rows > 0 and .expected_code_present and .estado_0 == 0' <<< "$summary" >/dev/null; then
+              failed=1
+            fi
+          }
+
+          # Positive controls followed by the exact Postman and PDF examples.
+          probe region Consulta_Region '{}' '13'
+          probe marcas Consulta_Marcas '{}' '12'
+          probe comuna_postman Consulta_Comuna '{"Region":13,"Marca":"Foton"}' '91'
+          probe comuna_pdf Consulta_Comuna '{"Region":"13","Marca":"Foton"}' '91'
+          probe sucursal_postman Consulta_Sucursal '{"Dealer":"25","Marca":"Foton","Comuna":103,"TipoServicio":1}' '3'
+          probe sucursal_pdf Consulta_Sucursal '{"Dealer":"25","Marca":"Foton","Comuna":"103","TipoServicio":"1"}' '3'
+
+          if [[ "$failed" == 1 ]]; then
+            echo "DOCUMENTED_CONTRACT_NOT_REPRODUCED (see each HTTP and catalog result)"
+            exit 1
+          fi
+          echo "DOCUMENTED_CONTRACT_REPRODUCED"
