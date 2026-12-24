@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {runQa} from './qa-smoke.js';
+import {EventEmitter} from 'node:events';
+import {runQa,createQaQuery} from './qa-smoke.js';
 
 const entry=(Codigo,Nombre)=>({Codigo,Nombre});
 const noSlots=[{Estado:0,Descripcion:'Sin disponibilidad esta sucursal, última fecha consultada: fixture'}];
@@ -75,4 +76,31 @@ test('undocumented response without status does not falsely certify slots',async
 });
 test('invalid date is rejected before upstream I/O',async()=>{
   await assert.rejects(runQa({query:()=>assert.fail('unexpected network'),rut:'11111111-1',fecha:'31-02-2026'}),/INVALID_ARGUMENTS/);
+});
+
+test('QA wire probe sends both documented region types without changing MCP validation',async()=>{
+  const bodies=[];
+  const request=(url,options,callback)=>{
+    const req=new EventEmitter();
+    req.destroy=()=>req.emit('close');
+    req.end=body=>{
+      bodies.push(JSON.parse(body.toString()));
+      assert.equal(options.headers['Content-Length'],body.length);
+      assert.equal(url.searchParams.get('op'),'Consulta_Comuna');
+      const res=new EventEmitter();res.statusCode=200;
+      callback(res);
+      res.emit('data',Buffer.from('[]'));res.emit('end');req.emit('close');
+    };
+    return req;
+  };
+  const query=createQaQuery({baseUrl:'https://example.invalid/api',apiKey:'fixture'},request);
+  await query('Consulta_Comuna',{Region:13,Marca:'Foton'});
+  await query('Consulta_Comuna',{Region:'13',Marca:'Foton'});
+  assert.deepEqual(bodies,[{Region:13,Marca:'Foton'},{Region:'13',Marca:'Foton'}]);
+});
+test('QA comparison follows valid string catalog if numeric fails',async()=>{
+  const {query}=fixture();const logs=[];
+  const result=await runQa({query:async(op,args)=>op==='Consulta_Comuna'?(typeof args.Region==='string'?[entry(556,'Comuna fixture')]:blocked):query(op,args),rut:'11111111-1',dealer:'dealer-fixture',tipoServicio:2,nDias:9,fecha:'28-12-2026',compareRegionTypes:true,log:(...a)=>logs.push(a.join(' '))});
+  assert.equal(result.success,true);
+  assert.ok(logs.some(x=>x.includes('numeric_valid=0 string_valid=1')));
 });
