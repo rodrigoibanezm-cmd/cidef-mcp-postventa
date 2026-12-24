@@ -21,6 +21,24 @@ const catalog = rows => {
 };
 const preferred = (items, label) => [...items].sort((a,b) => Number(b.label === label) - Number(a.label === label));
 
+
+ // Never log arbitrary upstream text: only recognized diagnostic phrases.
+export function communeDiagnostic(args, rows) {
+  const brand = /^(foton|dongfeng|dfm|jac|changan|baic|brilliance|jinbei|shineray|ssangyong|kia|hyundai|chevrolet|mg|maxus|chery|jetour|geely|great wall|gwm|haval|soueast|jmc)$/i.test(args.Marca) ? args.Marca : '[MARCA_NO_LISTADA]';
+  const patterns = [
+    [/regi[oó]n.{0,30}(inv[aá]lid|no existe|no encontr|incorrect)/i,'REGION_INVALIDA'],
+    [/marca.{0,30}(inv[aá]lid|no existe|no encontr|incorrect)/i,'MARCA_INVALIDA'],
+    [/sin comunas|no (hay|existen|se encontraron) comunas/i,'SIN_COMUNAS'],
+    [/sin registros|no (hay|existen|se encontraron) registros|sin datos/i,'SIN_REGISTROS'],
+    [/par[aá]metro/i,'ERROR_PARAMETROS'],
+    [/no autorizad|credencial|api.?key/i,'ERROR_AUTORIZACION']
+  ];
+  return rows.slice(0,10).map(row => {
+    const desc = typeof row.Descripcion === 'string' ? row.Descripcion : '';
+    return {Region:args.Region,Marca:brand,Estado:['0','1'].includes(String(row.Estado))?String(row.Estado):'OTRO',Descripcion:patterns.find(([re])=>re.test(desc))?.[1] || (desc?'NO_RECONOCIDA':'AUSENTE')};
+  });
+}
+
 function availabilityStatus(rows) {
   if (rows.length === 0) return 'RESPUESTA_VACIA';
   if (rows.every(row => negative(row) && typeof row.Descripcion === 'string' && /^sin disponibilidad\b/i.test(row.Descripcion.trim()))) return 'SIN_CUPOS_DOCUMENTADO';
@@ -44,6 +62,7 @@ export async function runQa({ query, rut, dealer = '25', tipoServicio = 1, nDias
       if (!Array.isArray(rows) || !rows.every(row => row && typeof row === 'object' && !Array.isArray(row))) throw new Error('UNEXPECTED_RESPONSE_SHAPE');
       count.ok++;
       log(op, 'TRANSPORT_OK', 'rows='+rows.length, 'estado0='+rows.filter(negative).length);
+      if (op === 'Consulta_Comuna') for (const diagnostic of communeDiagnostic(args, rows)) log(op, 'DIAGNOSTIC', JSON.stringify(diagnostic));
       return rows;
     } catch(e) {
       count.fail++;
