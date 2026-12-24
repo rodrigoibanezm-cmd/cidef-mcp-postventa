@@ -134,10 +134,14 @@ export async function runQa({ query, rut, dealer = '25', tipoServicio = 1, nDias
   }
   // Independent documented example: never count this as a successful dynamic chain.
   if (directProbe && statuses.Consulta_Comuna !== 'CATALOGO_VALIDO') {
-    const args={Dealer:'25',Marca:'Foton',Comuna:103,TipoServicio:1};
-    const rows=await call('Consulta_Sucursal',args);
-    const branches=catalog(rows);
-    log('QA_DIRECT_PROBE','Consulta_Sucursal',JSON.stringify(args),'valid_branches='+branches.length,'estado0='+rows.filter(negative).length);
+    const branches=[];
+    for (const Comuna of [91,103]) {
+      const args={Dealer:'25',Marca:'Foton',Comuna,TipoServicio:1};
+      const rows=await call('Consulta_Sucursal',args);
+      const found=catalog(rows);
+      branches.push(...found);
+      log('QA_DIRECT_PROBE','Consulta_Sucursal',JSON.stringify(args),'valid_branches='+found.length,'estado0='+rows.filter(negative).length,'branch_codes='+found.map(b=>b.code).join(','));
+    }
     const codes=[...new Set([...branches.map(b=>b.code).slice(0,3),3])];
     for (const Sucursal of codes) {
       const source=branches.some(b=>b.code===Sucursal)?'CATALOGO':'EJEMPLO_DOCUMENTADO';
