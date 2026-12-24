@@ -1,0 +1,18 @@
+name: QA read-only smoke
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  smoke:
+    environment: QA
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - run: node scripts/qa-smoke.js
+        env:
+          POSTVENTA_API_URL: ${{ secrets.POSTVENTA_API_URL }}
+          POSTVENTA_API_KEY: ${{ secrets.POSTVENTA_API_KEY }}
+          QA_RUT: ${{ secrets.QA_RUT }}

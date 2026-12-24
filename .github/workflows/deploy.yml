@@ -1,0 +1,39 @@
+name: Deploy QA
+on: workflow_dispatch
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  deploy:
+    environment: QA
+    runs-on: ubuntu-latest
+    concurrency: cidef-mcp-postventa-qa
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci && npm run check && npm test
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Build image and update preconfigured QA app
+        env:
+          RG: ${{ vars.AZURE_RESOURCE_GROUP }}
+          ACR: ${{ vars.AZURE_ACR_NAME }}
+        run: |
+          set -eu
+          APP=cidef-mcp-postventa
+          az containerapp show -g "$RG" -n "$APP" --query name -o tsv --only-show-errors
+          REGISTRY=$(az acr show -n "$ACR" --query loginServer -o tsv --only-show-errors)
+          az acr login -n "$ACR" --only-show-errors
+          IMAGE="$REGISTRY/$APP:$GITHUB_SHA"
+          docker build -t "$IMAGE" .
+          docker push "$IMAGE"
+          az containerapp update -g "$RG" -n "$APP" --image "$IMAGE" --only-show-errors --query properties.latestRevisionName -o tsv
+          HOST=$(az containerapp show -g "$RG" -n "$APP" --query properties.configuration.ingress.fqdn -o tsv --only-show-errors)
+          curl --fail --retry 8 --retry-delay 5 "https://$HOST/healthz"
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST "https://$HOST/mcp")" = 401
