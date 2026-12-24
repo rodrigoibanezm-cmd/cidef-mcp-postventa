@@ -6,7 +6,7 @@ permissions:
 jobs:
   deploy:
     environment: QA
-    runs-on: ubuntu-latest
+    runs-on: ${{ vars.QA_DEPLOY_RUNNER || 'ubuntu-latest' }}
     concurrency: cidef-mcp-postventa-qa
     steps:
       - uses: actions/checkout@v4
@@ -24,10 +24,13 @@ jobs:
         env:
           RG: ${{ vars.AZURE_RESOURCE_GROUP }}
           ACR: ${{ vars.AZURE_ACR_NAME }}
+          QA_DEPLOY_RUNNER: ${{ vars.QA_DEPLOY_RUNNER }}
         run: |
-          set -eu
+          set -euo pipefail
+          test -n "$QA_DEPLOY_RUNNER" || { echo "QA_DEPLOY_RUNNER must have private network access"; exit 1; }
           APP=cidef-mcp-postventa
           az containerapp show -g "$RG" -n "$APP" --query name -o tsv --only-show-errors
+          test "$(az containerapp show -g "$RG" -n "$APP" --query properties.configuration.ingress.external -o tsv --only-show-errors)" = false
           REGISTRY=$(az acr show -n "$ACR" --query loginServer -o tsv --only-show-errors)
           az acr login -n "$ACR" --only-show-errors
           IMAGE="$REGISTRY/$APP:$GITHUB_SHA"
@@ -36,4 +39,7 @@ jobs:
           az containerapp update -g "$RG" -n "$APP" --image "$IMAGE" --only-show-errors --query properties.latestRevisionName -o tsv
           HOST=$(az containerapp show -g "$RG" -n "$APP" --query properties.configuration.ingress.fqdn -o tsv --only-show-errors)
           curl --fail --retry 8 --retry-delay 5 "https://$HOST/healthz"
-          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST "https://$HOST/mcp")" = 401
+          curl --fail --silent --show-error -X POST "https://$HOST/mcp" \
+            -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+            -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \
+            | node -e 'let s="";process.stdin.on("data",d=>s+=d);process.stdin.on("end",()=>{const r=JSON.parse(s);if(r.result?.tools?.length!==10)process.exit(1)})'

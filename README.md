@@ -32,17 +32,14 @@ Variables obligatorias para iniciar (configurarlas por entorno o secretos; no en
 
 - POSTVENTA_API_URL: URL HTTPS del gateway QA, sin query.
 - POSTVENTA_API_KEY: valor completo del header Authorization, sin prefijo adicional.
-- MCP_ENTRA_TENANT_ID: tenant autorizado.
-- MCP_ENTRA_CLIENT_ID: app recurso Entra de postventa con scope delegado access_as_user.
-- MCP_PUBLIC_URL: origen público HTTPS sin ruta.
 - PORT: opcional (3000).
 
-POST /mcp: Streamable HTTP sin sesión. GET /healthz: liveness, no verifica el upstream. OAuth metadata en /.well-known/oauth-protected-resource. Tokens Entra v2 RS256 (issuer, tenant, audiencia, expiración, firma, scope). Se consulta JWKS sin cache local. Se permite Origin de ChatGPT; clientes no navegador pueden omitirlo. Configurar una app recurso exclusiva de postventa y limitar su acceso a usuarios autorizados. No habilitar acceso anónimo: lectura de cliente/vehículo contiene datos personales.
+POST /mcp: Streamable HTTP sin sesión ni autenticación (sin OAuth, clave ni PIN). GET /healthz: liveness, no verifica el upstream. El consumidor no necesita configurar credenciales. Se permite Origin de ChatGPT; clientes no navegador pueden omitirlo. La credencial POSTVENTA_API_KEY es exclusivamente interna, exigida por InTouchCRM. Como las consultas por RUT entregan datos personales, mantener ingress privado; no publicar el servicio en Internet sin definir el alcance de exposición.
 
 ## Validación y acciones
 
 - CI: npm ci, sintaxis, tests y Docker build con Node 22.
 - QA: workflow manual **QA read-only smoke**, entorno GitHub QA. Crear los secretos POSTVENTA_API_URL, POSTVENTA_API_KEY y QA_RUT (RUT sintético autorizado). También se puede ejecutar localmente con esas variables y `node scripts/qa-smoke.js`. Usa ejemplos documentales; verificar que los códigos de catálogo sigan vigentes. Reporta únicamente estado técnico y número de filas/Estado=0. Un PASS prueba transporte/forma JSON, no disponibilidad o existencia de registros.
-- Despliegue manual: workflow **Deploy QA**, requiere preparar identidad Azure OIDC y Container App exclusiva, con el puerto 3000, secrets/env anteriores y probes /healthz. No provisiona ni altera OAuth u otros servicios. Configurar entorno GitHub QA con AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID (secrets) y AZURE_RESOURCE_GROUP, AZURE_ACR_NAME (vars). El registro debe permitir push a la identidad de deploy y pull a la app. Revisar autorizaciones Entra antes de exponerla.
+- Despliegue manual: workflow **Deploy QA**, requiere preparar identidad Azure OIDC y Container App exclusiva, con el puerto 3000, secrets/env anteriores y probes /healthz. No provisiona infraestructura ni modifica otros servicios. Requiere ingress privado y un runner con acceso a la red de QA (variable QA_DEPLOY_RUNNER). Configurar entorno GitHub QA con AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID (secrets) y AZURE_RESOURCE_GROUP, AZURE_ACR_NAME (vars). El registro debe permitir push a la identidad de deploy y pull a la app. OIDC autoriza únicamente el despliegue de infraestructura y no autentica a consumidores MCP.
 
 Objetivo 1: el acceso real a QA desde el entorno de desarrollo está bloqueado por resolución DNS. La prueba QA queda pendiente; no se califican fixtures como validación real. No hay despliegue ejecutado.

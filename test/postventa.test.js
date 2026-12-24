@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { generateKeyPairSync, sign } from 'node:crypto';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -9,7 +8,6 @@ import { operations, validate } from '../src/operations.js';
 import { createApi } from '../src/api.js';
 import { createMcpServer } from '../src/mcp.js';
 import { createHttpServer } from '../src/index.js';
-import { createOAuth } from '../src/auth.js';
 
 const args = {
   Consulta_Cliente: { Rut: '11111111-1' }, Consulta_Vehiculos: { Rut: '111111111' }, Consulta_Region: {}, Consulta_Marcas: {},
@@ -82,42 +80,31 @@ test('official MCP client: discovery, all calls, write denial and redacted error
     assert.equal((await client.callTool({name:'Consulta_Cliente',arguments:{}})).isError,true);
   } finally { await client.close(); await server.close(); }
 });
-const tenant = '00000000-0000-4000-8000-000000000001';
-const clientId = '00000000-0000-4000-8000-000000000002';
-const issuer = 'https://login.microsoftonline.com/'+tenant+'/v2.0';
-const config = {MCP_ENTRA_TENANT_ID:tenant,MCP_ENTRA_CLIENT_ID:clientId,MCP_PUBLIC_URL:'https://mcp.invalid'};
-const {publicKey,privateKey} = generateKeyPairSync('rsa',{modulusLength:2048});
-const jwk = {...publicKey.export({format:'jwk'}),kid:'fixture',use:'sig'};
-const oauth = createOAuth(config,async()=>({ok:true,json:async()=>({keys:[jwk]})}));
-function token(overrides = {}, header = {}) {
-  const now = Math.floor(Date.now()/1000);
-  const h = Buffer.from(JSON.stringify({alg:'RS256',kid:'fixture',...header})).toString('base64url');
-  const p = Buffer.from(JSON.stringify({iss:issuer,tid:tenant,aud:clientId,exp:now+60,nbf:now-1,sub:'fixture',scp:'access_as_user',...overrides})).toString('base64url');
-  return h+'.'+p+'.'+sign('RSA-SHA256',Buffer.from(h+'.'+p),privateKey).toString('base64url');
-}
-test('OAuth fail closed: signature, audience, issuer, tenant, expiry, scope', async()=>{
-  assert.equal((await oauth.authorize('Bearer '+token())).status,200);
-  assert.equal((await oauth.authorize()).status,401);
-  for(const claims of [{aud:'other'},{iss:'other'},{tid:'other'},{exp:1},{nbf:9999999999},{sub:''}]) assert.equal((await oauth.authorize('Bearer '+token(claims))).status,401);
-  assert.equal((await oauth.authorize('Bearer '+token({}, {alg:'none'}))).status,401);
-  assert.equal((await oauth.authorize('Bearer '+token().split('.').slice(0,2).join('.')+'.AAAA')).status,401);
-  assert.equal((await oauth.authorize('Bearer '+token({scp:'wrong'}))).status,403);
-});
-test('HTTP transport: health, OAuth metadata, 401 and real stateless MCP client', async t=>{
-  const server = createHttpServer({query:async()=>[{Estado:1}],oauth});
+test('HTTP transport: health, no auth discovery, and anonymous stateless MCP client', async t=>{
+  const calls = [];
+  const server = createHttpServer({query:async(name,body)=>{
+    calls.push(name);
+    assert.deepEqual(body,args[name]);
+    return [{Estado:1}];
+  }});
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   t.after(()=>new Promise(resolve=>server.close(resolve)));
   const base='http://127.0.0.1:'+server.address().port;
   assert.equal((await fetch(base+'/healthz')).status,200);
-  assert.equal((await (await fetch(base+'/.well-known/oauth-protected-resource')).json()).resource,'https://mcp.invalid/mcp');
-  const denied=await fetch(base+'/mcp',{method:'POST'});
-  assert.equal(denied.status,401);
-  assert.match(denied.headers.get('www-authenticate'),/resource_metadata/);
+  for (const path of ['/.well-known/oauth-protected-resource','/.well-known/oauth-protected-resource/mcp','/mcp/.well-known/oauth-protected-resource']) {
+    const response=await fetch(base+path);
+    assert.equal(response.status,404);
+    assert.equal(response.headers.has('www-authenticate'),false);
+  }
   const client = new Client({name:'test',version:'1'});
-  await client.connect(new StreamableHTTPClientTransport(new URL(base+'/mcp'),{requestInit:{headers:{Authorization:'Bearer '+token()}}}));
+  await client.connect(new StreamableHTTPClientTransport(new URL(base+'/mcp')));
   try{
     assert.equal((await client.listTools()).tools.length,10);
-    const result=await client.callTool({name:'Consulta_Region',arguments:{}});
-    assert.deepEqual(JSON.parse(result.content[0].text),[{Estado:1}]);
+    for (const name of Object.keys(args)) {
+      const result=await client.callTool({name,arguments:args[name]});
+      assert.deepEqual(JSON.parse(result.content[0].text),[{Estado:1}]);
+    }
+    assert.equal((await client.callTool({name:'Graba_Cliente',arguments:{}})).isError,true);
+    assert.deepEqual(calls,Object.keys(args));
   }finally{await client.close();}
 });
