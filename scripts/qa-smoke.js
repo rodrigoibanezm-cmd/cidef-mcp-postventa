@@ -1,29 +1,113 @@
+import { pathToFileURL } from 'node:url';
 import { createApi } from '../src/api.js';
-import { operations } from '../src/operations.js';
-const rut = process.env.QA_RUT;
-if (!rut) throw new Error('QA_RUT_REQUIRED: usar únicamente un RUT de pruebas autorizado');
-const query = createApi({ baseUrl: process.env.POSTVENTA_API_URL, apiKey: process.env.POSTVENTA_API_KEY });
-const fecha = new Intl.DateTimeFormat('en-GB', { timeZone: 'America/Santiago', day: '2-digit', month: '2-digit', year: 'numeric' }).format(new Date(Date.now() + 86400000)).replaceAll('/', '-');
-const availability = { Marca: 'Foton', Sucursal: 3, Fecha: fecha, TipoServicio: 1 };
-const args = {
-  Consulta_Cliente: { Rut: rut }, Consulta_Vehiculos: { Rut: rut },
-  Consulta_Region: {}, Consulta_Marcas: {}, Consulta_Modelos: { Marca: 'Foton' },
-  Consulta_Comuna: { Region: 13, Marca: 'Foton' },
-  Consulta_Sucursal: { Dealer: '25', Marca: 'Foton', Comuna: 103, TipoServicio: 1 },
-  Consulta_Mantenciones: { Tipo: 1, Marca: 'Foton', Modelo: 'TM5', Anho: 2020 },
-  Consulta_Disponibilidad: availability, Consulta_Dia_Disponible: { ...availability, N_Dias: 7 }
+import { operations, validate } from '../src/operations.js';
+
+const integerCode = value => {
+  if (typeof value !== 'number' && typeof value !== 'string') return null;
+  if (typeof value === 'string' && !/^\d+$/.test(value.trim())) return null;
+  const n = Number(value);
+  return Number.isSafeInteger(n) && n >= 0 && n <= 2147483647 ? n : null;
 };
-let passed = 0;
-for (const { name } of operations) {
+const name = value => typeof value === 'string' && value.trim() && value.length <= 200 ? value : null;
+const negative = row => String(row.Estado) === '0';
+const catalog = rows => {
+  const items = new Map();
+  for (const row of rows) {
+    const code = integerCode(row.Codigo);
+    const label = name(row.Nombre);
+    if (!negative(row) && code !== null && label !== null) items.set(code, { code, label });
+  }
+  return [...items.values()];
+};
+const preferred = (items, label) => [...items].sort((a,b) => Number(b.label === label) - Number(a.label === label));
+
+function availabilityStatus(rows) {
+  if (rows.length === 0) return 'RESPUESTA_VACIA';
+  if (rows.every(row => negative(row) && typeof row.Descripcion === 'string' && /^sin disponibilidad\b/i.test(row.Descripcion.trim()))) return 'SIN_CUPOS_DOCUMENTADO';
+  if (rows.some(negative)) return 'ESTADO_0_NO_CONFIRMADO';
+  // The QA document only provides an example of no availability, not a positive slot schema.
+  return rows.every(row => String(row.Estado) === '1') ? 'ESTADO_1' : 'RESPUESTA_SIN_CONTRATO_POSITIVO';
+}
+const validAvailability = s => ['SIN_CUPOS_DOCUMENTADO','ESTADO_1'].includes(s);
+const maxCalls = { comunas: 16, sucursales: 24, disponibilidad: 6 };
+
+export async function runQa({ query, rut, dealer = '25', tipoServicio = 1, nDias = 7, fecha, log = console.log }) {
+  if (!rut || !name(dealer) || integerCode(tipoServicio) === null || integerCode(nDias) === null || nDias < 1 || nDias > 31) throw new Error('QA_CONFIG_INVALID');
+  validate('Consulta_Cliente',{Rut:rut});
+  validate('Consulta_Disponibilidad',{Marca:'validation',Sucursal:0,Fecha:fecha,TipoServicio:tipoServicio});
+  const stats = new Map(operations.map(({name}) => [name, {ok:0, fail:0}]));
+  const statuses = Object.fromEntries(['Consulta_Comuna','Consulta_Sucursal','Consulta_Disponibilidad','Consulta_Dia_Disponible'].map(op => [op,'NO_EJECUTADA']));
+  async function call(op, args) {
+    const count = stats.get(op);
+    try {
+      const rows = await query(op,args);
+      if (!Array.isArray(rows) || !rows.every(row => row && typeof row === 'object' && !Array.isArray(row))) throw new Error('UNEXPECTED_RESPONSE_SHAPE');
+      count.ok++;
+      log(op, 'TRANSPORT_OK', 'rows='+rows.length, 'estado0='+rows.filter(negative).length);
+      return rows;
+    } catch(e) {
+      count.fail++;
+      log(op, 'TRANSPORT_FAIL', /^(UPSTREAM_[A-Z_0-9]+|UNEXPECTED_RESPONSE_SHAPE|INVALID_ARGUMENTS)$/.test(e.message) ? e.message : 'ERROR');
+      return [];
+    }
+  }
+  await call('Consulta_Cliente',{Rut:rut});
+  await call('Consulta_Vehiculos',{Rut:rut});
+  const regions = catalog(await call('Consulta_Region',{}));
+  const brands = preferred(catalog(await call('Consulta_Marcas',{})), 'Foton');
+  const brand = brands[0]?.label;
+  if (brand) {
+    const models = preferred(catalog(await call('Consulta_Modelos',{Marca:brand})), 'TM5');
+    if (models.length) await call('Consulta_Mantenciones',{Tipo:tipoServicio,Marca:brand,Modelo:models[0].label,Anho:2020});
+  }
+  log('CATALOGOS_VALIDOS', 'regiones='+regions.length, 'marcas='+brands.length);
+  let communeAttempts=0, branchAttempts=0, availabilityAttempts=0;
+  let done=false;
+  // Use only catalog values returned by QA for the entire route; never guess a code.
+  search: for (const {label:Marca} of brands) {
+    for (const {code:Region} of regions) {
+      if (communeAttempts >= maxCalls.comunas || branchAttempts >= maxCalls.sucursales || availabilityAttempts >= maxCalls.disponibilidad) break search;
+      communeAttempts++;
+      const communes = catalog(await call('Consulta_Comuna',{Region,Marca}));
+      if (communes.length) statuses.Consulta_Comuna='CATALOGO_VALIDO';
+      else if (statuses.Consulta_Comuna==='NO_EJECUTADA') statuses.Consulta_Comuna='SIN_CATALOGO_VALIDO';
+      for (const {code:Comuna} of communes) {
+        if (branchAttempts >= maxCalls.sucursales || availabilityAttempts >= maxCalls.disponibilidad) break search;
+        branchAttempts++;
+        const branches = catalog(await call('Consulta_Sucursal',{Dealer:dealer,Marca,Comuna,TipoServicio:tipoServicio}));
+        if (branches.length) statuses.Consulta_Sucursal='CATALOGO_VALIDO';
+        else if (statuses.Consulta_Sucursal==='NO_EJECUTADA') statuses.Consulta_Sucursal='SIN_CATALOGO_VALIDO';
+        for (const {code:Sucursal} of branches) {
+          if (availabilityAttempts >= maxCalls.disponibilidad) break search;
+          availabilityAttempts++;
+          const args={Marca,Sucursal,Fecha:fecha,TipoServicio:tipoServicio};
+          const day=availabilityStatus(await call('Consulta_Disponibilidad',args));
+          const next=availabilityStatus(await call('Consulta_Dia_Disponible',{...args,N_Dias:nDias}));
+          statuses.Consulta_Disponibilidad=day;
+          statuses.Consulta_Dia_Disponible=next;
+          if (validAvailability(day) && validAvailability(next)) { done=true; break search; }
+        }
+      }
+    }
+  }
+  // A negative documented availability response is valid functionality, not a confirmed slot.
+  const transportPassed=[...stats.values()].filter(s=>s.ok>0).length;
+  const transportFailures=[...stats.values()].reduce((n,s)=>n+s.fail,0);
+  const functionalPassed=Object.entries(statuses).filter(([op,status])=>op==='Consulta_Comuna'||op==='Consulta_Sucursal' ? status==='CATALOGO_VALIDO' : validAvailability(status)).length;
+  for (const [op,status] of Object.entries(statuses)) log(op,'FUNCTIONAL',status);
+  log('QA transport/JSON:', transportPassed+'/'+operations.length, 'failed_attempts='+transportFailures);
+  log('QA functional chain:', functionalPassed+'/4', 'same_branch='+done);
+  return {transportPassed,transportFailures,functionalPassed,done,statuses,success:transportPassed===operations.length && transportFailures===0 && functionalPassed===4 && done};
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
-    const data = await query(name, args[name]);
-    if (!Array.isArray(data) || !data.every(x => x && typeof x === 'object' && !Array.isArray(x))) throw new Error('UNEXPECTED_RESPONSE_SHAPE');
-    // Deliberately print no values, customer records or upstream messages.
-    console.log(name, 'PASS', 'rows=' + data.length, 'estado0=' + data.filter(x => String(x.Estado) === '0').length);
-    passed++;
-  } catch (e) {
-    console.log(name, 'FAIL', /^(UPSTREAM_[A-Z_0-9]+|UNEXPECTED_RESPONSE_SHAPE)$/.test(e.message) ? e.message : 'ERROR');
+    const query=createApi({baseUrl:process.env.POSTVENTA_API_URL,apiKey:process.env.POSTVENTA_API_KEY});
+    const fecha=process.env.QA_FECHA || new Intl.DateTimeFormat('en-GB',{timeZone:'America/Santiago',day:'2-digit',month:'2-digit',year:'numeric'}).format(new Date(Date.now()+86400000)).replaceAll('/','-');
+    const result=await runQa({query,rut:process.env.QA_RUT,dealer:process.env.QA_DEALER || '25',tipoServicio:integerCode(process.env.QA_TIPO_SERVICIO || '1'),nDias:integerCode(process.env.QA_N_DIAS || '7'),fecha});
+    if (!result.success) process.exitCode=1;
+  } catch {
+    console.error('QA_CONFIG_OR_EXECUTION_ERROR');
+    process.exitCode=1;
   }
 }
-console.log('QA transport/JSON:', passed + '/' + operations.length);
-if (passed !== operations.length) process.exitCode = 1;

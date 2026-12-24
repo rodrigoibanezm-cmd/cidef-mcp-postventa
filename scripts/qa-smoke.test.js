@@ -1,0 +1,78 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {runQa} from './qa-smoke.js';
+
+const entry=(Codigo,Nombre)=>({Codigo,Nombre});
+const noSlots=[{Estado:0,Descripcion:'Sin disponibilidad esta sucursal, última fecha consultada: fixture'}];
+const blocked=[{Estado:0,Descripcion:'fixture privado no imprimir'}];
+function fixture({noBranches=false, badAvailability=false, unknownPositive=false, noCatalog=false, fallback=false}={}) {
+  const calls=[];
+  const query=async(op,args)=>{
+    calls.push({op,args});
+    switch(op){
+      case 'Consulta_Cliente': return [{Estado:1,Rut:'fixture-personal',Email:'fixture-secret'}];
+      case 'Consulta_Vehiculos': return [{Estado:1,Vin:'fixture-vin'}];
+      case 'Consulta_Region': return noCatalog?blocked:[entry('44','Región fixture'),entry(55,'Otra región')];
+      case 'Consulta_Marcas': return [entry(123,'Marca fixture')];
+      case 'Consulta_Modelos': assert.deepEqual(args,{Marca:'Marca fixture'});return [entry(1,'Modelo fixture')];
+      case 'Consulta_Mantenciones': assert.equal(args.Modelo,'Modelo fixture');return [{Kilometraje:10000}];
+      case 'Consulta_Comuna': return args.Region===44?blocked:[entry('555','Comuna fixture'),entry(556,'Otra comuna')];
+      case 'Consulta_Sucursal':
+        assert.equal(args.Dealer,'dealer-fixture');assert.equal(args.TipoServicio,2);assert.equal(args.Marca,'Marca fixture');
+        return noBranches||args.Comuna===555?blocked:[entry('777','Sucursal fixture'),entry(778,'Sucursal alternativa')];
+      case 'Consulta_Disponibilidad':
+      case 'Consulta_Dia_Disponible':
+        assert.ok([777,778].includes(args.Sucursal));assert.equal(args.Fecha,'28-12-2026');
+        if(op==='Consulta_Dia_Disponible')assert.equal(args.N_Dias,9);
+        return unknownPositive?[{Descripcion:"fixture unknown"}]:badAvailability||(fallback&&args.Sucursal===777)?blocked:noSlots;
+      default: assert.fail('unexpected operation');
+    }
+  };
+  return {query,calls};
+}
+async function execute(options){
+  const {query,calls}=fixture(options);const logs=[];
+  const result=await runQa({query,rut:'11111111-1',dealer:'dealer-fixture',tipoServicio:2,nDias:9,fecha:'28-12-2026',log:(...args)=>logs.push(args.join(' '))});
+  for(const value of ['fixture-private','fixture-personal','fixture-secret','fixture-vin','fixture privado','11111111-1','dealer-fixture','Marca fixture','Sucursal fixture']) assert.ok(!logs.join('\n').includes(value));
+  return {result,calls};
+}
+test('dynamic chain uses actual codes and documented no-slot result',async()=>{
+  const {result,calls}=await execute();
+  assert.equal(result.success,true);
+  assert.equal(result.transportPassed,10);
+  assert.equal(result.functionalPassed,4);
+  assert.equal(result.statuses.Consulta_Disponibilidad,'SIN_CUPOS_DOCUMENTADO');
+  assert.deepEqual(calls.filter(x=>x.op==='Consulta_Comuna').map(x=>x.args.Region),[44,55]);
+  assert.deepEqual(calls.filter(x=>x.op==='Consulta_Sucursal').map(x=>x.args.Comuna),[555,556]);
+});
+test('tries another real branch when availability is not recognized',async()=>{
+  const {result,calls}=await execute({fallback:true});
+  assert.equal(result.success,true);
+  assert.deepEqual(calls.filter(x=>x.op==='Consulta_Disponibilidad').map(x=>x.args.Sucursal),[777,778]);
+});
+test('unknown Estado=0 is not a functional PASS despite valid transport',async()=>{
+  const {result}=await execute({badAvailability:true});
+  assert.equal(result.transportPassed,10);
+  assert.equal(result.functionalPassed,2);
+  assert.equal(result.success,false);
+});
+test('no branch catalog prevents availability calls; no invented identifiers',async()=>{
+  const {result,calls}=await execute({noBranches:true});
+  assert.equal(result.success,false);
+  assert.equal(result.statuses.Consulta_Disponibilidad,'NO_EJECUTADA');
+  assert.ok(!calls.some(x=>x.op==='Consulta_Disponibilidad'));
+});
+test('no region catalog prevents dependent calls',async()=>{
+  const {result,calls}=await execute({noCatalog:true});
+  assert.equal(result.success,false);
+  assert.ok(!calls.some(x=>x.op==='Consulta_Comuna'||x.op==='Consulta_Sucursal'));
+});
+
+test('undocumented response without status does not falsely certify slots',async()=>{
+  const {result}=await execute({unknownPositive:true});
+  assert.equal(result.success,false);
+  assert.equal(result.statuses.Consulta_Disponibilidad,'RESPUESTA_SIN_CONTRATO_POSITIVO');
+});
+test('invalid date is rejected before upstream I/O',async()=>{
+  await assert.rejects(runQa({query:()=>assert.fail('unexpected network'),rut:'11111111-1',fecha:'31-02-2026'}),/INVALID_ARGUMENTS/);
+});

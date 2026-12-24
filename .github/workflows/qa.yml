@@ -1,18 +1,46 @@
 name: QA read-only smoke
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      dealer:
+        description: 'Código dealer QA (ejemplo documental: 25)'
+        required: true
+        default: '25'
+        type: string
+      tipo_servicio:
+        description: 'Código tipo de servicio QA'
+        required: true
+        default: '1'
+        type: string
+      fecha:
+        description: 'Fecha DD-MM-YYYY (vacío: mañana en Chile)'
+        required: false
+        default: ''
+        type: string
+      n_dias:
+        description: 'Días de búsqueda (1 a 31)'
+        required: true
+        default: '7'
+        type: string
 permissions:
   contents: read
 jobs:
   smoke:
     environment: QA
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - run: node --test scripts/qa-smoke.test.js
       - run: node scripts/qa-smoke.js
         env:
           POSTVENTA_API_URL: ${{ secrets.POSTVENTA_API_URL }}
           POSTVENTA_API_KEY: ${{ secrets.POSTVENTA_API_KEY }}
           QA_RUT: ${{ secrets.QA_RUT }}
+          QA_DEALER: ${{ inputs.dealer }}
+          QA_TIPO_SERVICIO: ${{ inputs.tipo_servicio }}
+          QA_FECHA: ${{ inputs.fecha }}
+          QA_N_DIAS: ${{ inputs.n_dias }}
