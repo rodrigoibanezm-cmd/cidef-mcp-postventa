@@ -1,3 +1,4 @@
+import https from 'node:https';
 import { pathToFileURL } from 'node:url';
 import { createApi } from '../src/api.js';
 import { operations, validate } from '../src/operations.js';
@@ -49,7 +50,26 @@ function availabilityStatus(rows) {
 const validAvailability = s => ['SIN_CUPOS_DOCUMENTADO','ESTADO_1'].includes(s);
 const maxCalls = { comunas: 16, sucursales: 24, disponibilidad: 6 };
 
-export async function runQa({ query, rut, dealer = '25', tipoServicio = 1, nDias = 7, fecha, log = console.log }) {
+
+export function createQaQuery(config, request = https.request) {
+  const normal = createApi({...config, request});
+  return async (op, args) => {
+    if (op !== 'Consulta_Comuna' || typeof args.Region !== 'string') return normal(op,args);
+    const normalized = validate(op,{...args,Region:integerCode(args.Region)});
+    const body = Buffer.from(JSON.stringify({...normalized,Region:args.Region}));
+    // createApi validates the numeric form; the QA-only transport substitutes
+    // the documented string form on the wire, preserving all other safeguards.
+    const probe = createApi({...config,request:(url,options,callback)=>{
+      const req=request(url,{...options,headers:{...options.headers,'Content-Length':body.length}},callback);
+      const end=req.end.bind(req);
+      req.end=()=>end(body);
+      return req;
+    }});
+    return probe(op,normalized);
+  };
+}
+
+export async function runQa({ query, rut, dealer = '25', tipoServicio = 1, nDias = 7, fecha, compareRegionTypes = false, log = console.log }) {
   if (!rut || !name(dealer) || integerCode(tipoServicio) === null || integerCode(nDias) === null || nDias < 1 || nDias > 31) throw new Error('QA_CONFIG_INVALID');
   validate('Consulta_Cliente',{Rut:rut});
   validate('Consulta_Disponibilidad',{Marca:'validation',Sucursal:0,Fecha:fecha,TipoServicio:tipoServicio});
@@ -87,7 +107,10 @@ export async function runQa({ query, rut, dealer = '25', tipoServicio = 1, nDias
     for (const {code:Region} of regions) {
       if (communeAttempts >= maxCalls.comunas || branchAttempts >= maxCalls.sucursales || availabilityAttempts >= maxCalls.disponibilidad) break search;
       communeAttempts++;
-      const communes = catalog(await call('Consulta_Comuna',{Region,Marca}));
+      const numericRows = await call('Consulta_Comuna',{Region,Marca});
+      const stringRows = compareRegionTypes ? await call('Consulta_Comuna',{Region:String(Region),Marca}) : [];
+      if (compareRegionTypes) log('Consulta_Comuna','TYPE_COMPARISON','region='+Region,'numeric_valid='+catalog(numericRows).length,'string_valid='+catalog(stringRows).length);
+      const communes = catalog([...numericRows,...stringRows]);
       if (communes.length) statuses.Consulta_Comuna='CATALOGO_VALIDO';
       else if (statuses.Consulta_Comuna==='NO_EJECUTADA') statuses.Consulta_Comuna='SIN_CATALOGO_VALIDO';
       for (const {code:Comuna} of communes) {
@@ -121,9 +144,9 @@ export async function runQa({ query, rut, dealer = '25', tipoServicio = 1, nDias
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
-    const query=createApi({baseUrl:process.env.POSTVENTA_API_URL,apiKey:process.env.POSTVENTA_API_KEY});
+    const query=createQaQuery({baseUrl:process.env.POSTVENTA_API_URL,apiKey:process.env.POSTVENTA_API_KEY});
     const fecha=process.env.QA_FECHA || new Intl.DateTimeFormat('en-GB',{timeZone:'America/Santiago',day:'2-digit',month:'2-digit',year:'numeric'}).format(new Date(Date.now()+86400000)).replaceAll('/','-');
-    const result=await runQa({query,rut:process.env.QA_RUT,dealer:process.env.QA_DEALER || '25',tipoServicio:integerCode(process.env.QA_TIPO_SERVICIO || '1'),nDias:integerCode(process.env.QA_N_DIAS || '7'),fecha});
+    const result=await runQa({query,rut:process.env.QA_RUT,dealer:process.env.QA_DEALER || '25',tipoServicio:integerCode(process.env.QA_TIPO_SERVICIO || '1'),nDias:integerCode(process.env.QA_N_DIAS || '7'),fecha,compareRegionTypes:true});
     if (!result.success) process.exitCode=1;
   } catch {
     console.error('QA_CONFIG_OR_EXECUTION_ERROR');
