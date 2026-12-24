@@ -69,7 +69,7 @@ export function createQaQuery(config, request = https.request) {
   };
 }
 
-export async function runQa({ query, rut, dealer = '25', tipoServicio = 1, nDias = 7, fecha, compareRegionTypes = false, log = console.log }) {
+export async function runQa({ query, rut, dealer = '25', tipoServicio = 1, nDias = 7, fecha, compareRegionTypes = false, directProbe = false, log = console.log }) {
   if (!rut || !name(dealer) || integerCode(tipoServicio) === null || integerCode(nDias) === null || nDias < 1 || nDias > 31) throw new Error('QA_CONFIG_INVALID');
   validate('Consulta_Cliente',{Rut:rut});
   validate('Consulta_Disponibilidad',{Marca:'validation',Sucursal:0,Fecha:fecha,TipoServicio:tipoServicio});
@@ -132,6 +132,21 @@ export async function runQa({ query, rut, dealer = '25', tipoServicio = 1, nDias
       }
     }
   }
+  // Independent documented example: never count this as a successful dynamic chain.
+  if (directProbe && statuses.Consulta_Comuna !== 'CATALOGO_VALIDO') {
+    const args={Dealer:'25',Marca:'Foton',Comuna:103,TipoServicio:1};
+    const rows=await call('Consulta_Sucursal',args);
+    const branches=catalog(rows);
+    log('QA_DIRECT_PROBE','Consulta_Sucursal',JSON.stringify(args),'valid_branches='+branches.length,'estado0='+rows.filter(negative).length);
+    const codes=[...new Set([...branches.map(b=>b.code).slice(0,3),3])];
+    for (const Sucursal of codes) {
+      const source=branches.some(b=>b.code===Sucursal)?'CATALOGO':'EJEMPLO_DOCUMENTADO';
+      const params={Marca:'Foton',Sucursal,Fecha:fecha,TipoServicio:1};
+      const day=availabilityStatus(await call('Consulta_Disponibilidad',params));
+      const next=availabilityStatus(await call('Consulta_Dia_Disponible',{...params,N_Dias:nDias}));
+      log('QA_DIRECT_PROBE','Sucursal='+Sucursal,'source='+source,'day='+day,'next='+next);
+    }
+  }
   // A negative documented availability response is valid functionality, not a confirmed slot.
   const transportPassed=[...stats.values()].filter(s=>s.ok>0).length;
   const transportFailures=[...stats.values()].reduce((n,s)=>n+s.fail,0);
@@ -146,7 +161,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   try {
     const query=createQaQuery({baseUrl:process.env.POSTVENTA_API_URL,apiKey:process.env.POSTVENTA_API_KEY});
     const fecha=process.env.QA_FECHA || new Intl.DateTimeFormat('en-GB',{timeZone:'America/Santiago',day:'2-digit',month:'2-digit',year:'numeric'}).format(new Date(Date.now()+86400000)).replaceAll('/','-');
-    const result=await runQa({query,rut:process.env.QA_RUT,dealer:process.env.QA_DEALER || '25',tipoServicio:integerCode(process.env.QA_TIPO_SERVICIO || '1'),nDias:integerCode(process.env.QA_N_DIAS || '7'),fecha,compareRegionTypes:true});
+    const result=await runQa({query,rut:process.env.QA_RUT,dealer:process.env.QA_DEALER || '25',tipoServicio:integerCode(process.env.QA_TIPO_SERVICIO || '1'),nDias:integerCode(process.env.QA_N_DIAS || '7'),fecha,compareRegionTypes:true,directProbe:true});
     if (!result.success) process.exitCode=1;
   } catch {
     console.error('QA_CONFIG_OR_EXECUTION_ERROR');
