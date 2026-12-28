@@ -40,14 +40,24 @@ export function communeDiagnostic(args, rows) {
   });
 }
 
-function availabilityStatus(rows) {
+const validHour = value => typeof value === 'string' && /^(?:[01]\d|2[0-3]):[0-5]\d$/.test(value);
+function validDay(value) {
+  if (typeof value !== 'string' || !/^\d{2}-\d{2}-\d{4}$/.test(value)) return false;
+  const [day,month,year]=value.split('-').map(Number);
+  const date=new Date(Date.UTC(year,month-1,day));
+  return date.getUTCFullYear()===year && date.getUTCMonth()===month-1 && date.getUTCDate()===day;
+}
+function availabilityStatus(op, rows) {
   if (rows.length === 0) return 'RESPUESTA_VACIA';
   if (rows.every(row => negative(row) && typeof row.Descripcion === 'string' && /^sin disponibilidad\b/i.test(row.Descripcion.trim()))) return 'SIN_CUPOS_DOCUMENTADO';
   if (rows.some(negative)) return 'ESTADO_0_NO_CONFIRMADO';
-  // The QA document only provides an example of no availability, not a positive slot schema.
-  return rows.every(row => String(row.Estado) === '1') ? 'ESTADO_1' : 'RESPUESTA_SIN_CONTRATO_POSITIVO';
+  // Positive QA contract confirmed by provider 2026-12-28: Hora holds HH:mm
+  // for Consulta_Disponibilidad or DD-MM-YYYY for Consulta_Dia_Disponible.
+  const isDay=op==='Consulta_Dia_Disponible';
+  if (rows.every(row => (row.Estado===undefined || String(row.Estado)==='1') && (isDay?validDay:validHour)(row.Hora))) return isDay?'DIAS_VALIDOS':'CUPOS_VALIDOS';
+  return 'RESPUESTA_SIN_CONTRATO_POSITIVO';
 }
-const validAvailability = s => ['SIN_CUPOS_DOCUMENTADO','ESTADO_1'].includes(s);
+const validAvailability = s => ['SIN_CUPOS_DOCUMENTADO','CUPOS_VALIDOS','DIAS_VALIDOS'].includes(s);
 const maxCalls = { comunas: 16, sucursales: 24, disponibilidad: 6 };
 
 
@@ -123,8 +133,8 @@ export async function runQa({ query, rut, dealer = '25', tipoServicio = 1, nDias
           if (availabilityAttempts >= maxCalls.disponibilidad) break search;
           availabilityAttempts++;
           const args={Marca,Sucursal,Fecha:fecha,TipoServicio:tipoServicio};
-          const day=availabilityStatus(await call('Consulta_Disponibilidad',args));
-          const next=availabilityStatus(await call('Consulta_Dia_Disponible',{...args,N_Dias:nDias}));
+          const day=availabilityStatus('Consulta_Disponibilidad',await call('Consulta_Disponibilidad',args));
+          const next=availabilityStatus('Consulta_Dia_Disponible',await call('Consulta_Dia_Disponible',{...args,N_Dias:nDias}));
           statuses.Consulta_Disponibilidad=day;
           statuses.Consulta_Dia_Disponible=next;
           if (validAvailability(day) && validAvailability(next)) { done=true; break search; }
@@ -146,8 +156,8 @@ export async function runQa({ query, rut, dealer = '25', tipoServicio = 1, nDias
     for (const Sucursal of codes) {
       const source=branches.some(b=>b.code===Sucursal)?'CATALOGO':'EJEMPLO_DOCUMENTADO';
       const params={Marca:'Foton',Sucursal,Fecha:fecha,TipoServicio:1};
-      const day=availabilityStatus(await call('Consulta_Disponibilidad',params));
-      const next=availabilityStatus(await call('Consulta_Dia_Disponible',{...params,N_Dias:nDias}));
+      const day=availabilityStatus('Consulta_Disponibilidad',await call('Consulta_Disponibilidad',params));
+      const next=availabilityStatus('Consulta_Dia_Disponible',await call('Consulta_Dia_Disponible',{...params,N_Dias:nDias}));
       log('QA_DIRECT_PROBE','Sucursal='+Sucursal,'source='+source,'day='+day,'next='+next);
     }
   }
