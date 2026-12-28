@@ -1,6 +1,6 @@
 # CIDEF MCP Postventa
 
-Adaptador stateless, de solo lectura, para el gateway REST de agendamiento. Node.js 22 y SDK MCP oficial (única dependencia directa). Sin base de datos.
+Adaptador stateless, de solo lectura, para el gateway REST de agendamiento. Node.js 22 y SDK MCP oficial (y jose para OAuth en App Service). Sin base de datos.
 
 ## Contrato
 Diez herramientas con el mismo nombre y parámetros del gateway; el cliente envía GET con JSON en el body y Content-Length. No se ofrecen POST ni URL arbitrarias. El JSON de respuesta no se modifica; Estado=0 puede ser una respuesta válida del sistema de origen, no una falla del transporte.
@@ -25,7 +25,7 @@ Fecha: DD-MM-YYYY. Dealer se transmite como string; códigos numéricos y año c
 npm ci
 npm run check
 npm test
-npm start
+POSTVENTA_AUTH_MODE=private npm start
 ```
 
 Variables obligatorias para iniciar (configurarlas por entorno o secretos; no en archivos versionados):
@@ -34,7 +34,7 @@ Variables obligatorias para iniciar (configurarlas por entorno o secretos; no en
 - POSTVENTA_API_KEY: valor completo del header Authorization, sin prefijo adicional.
 - PORT: opcional (3000).
 
-POST /mcp: Streamable HTTP sin sesión ni autenticación (sin OAuth, clave ni PIN). GET /healthz: liveness, no verifica el upstream. El consumidor no necesita configurar credenciales. Se permite Origin de ChatGPT; clientes no navegador pueden omitirlo. La credencial POSTVENTA_API_KEY es exclusivamente interna, exigida por InTouchCRM. Como las consultas por RUT entregan datos personales, mantener ingress privado; no publicar el servicio en Internet sin definir el alcance de exposición.
+POST /mcp: Streamable HTTP sin sesión. Modo privado sin autenticación de consumidor; modo Entra obligatorio en App Service. GET /healthz: liveness, no verifica el upstream. El consumidor externo se autentica mediante OAuth Entra; dentro del modo privado no se requieren credenciales de consumidor. Se permite Origin de ChatGPT; clientes no navegador pueden omitirlo. La credencial POSTVENTA_API_KEY es exclusivamente interna, exigida por InTouchCRM. Como las consultas por RUT entregan datos personales, mantener el Container App privado. El App Service externo requiere OAuth Entra y un único usuario expresamente autorizado; no publicar una variante sin auth.
 
 ## Validación y acciones
 
@@ -50,3 +50,11 @@ POST /mcp: Streamable HTTP sin sesión ni autenticación (sin OAuth, clave ni PI
 ### Despliegue y validación remota — 28/12/2026
 
 [Deploy QA aprobado](https://github.com/rodrigoibanezm-cmd/cidef-mcp-postventa/actions/runs/52329530288) para `417f5cf`: OIDC existente, imagen publicada, Container App privada aprovisionada (0–1 réplicas), referencias a secretos QA y estado ARM Succeeded. El 28/12 a las 13:00 CL, el operador ejecutó desde la consola del contenedor de pruebas de la misma red: `GET /healthz` → HTTP 200, `tools/list` → 10 herramientas, `Consulta_Comuna` → 3 comunas, `Consulta_Sucursal` → sucursal 2 Vicuña Mackenna, `Consulta_Dia_Disponible` → 7 fechas válidas y `Consulta_Disponibilidad` → 9 horarios para 29-12-2026. La llamada MCP utiliza `Dealer: "25"` (string); el número fue rechazado correctamente por validación de argumentos. Cadena de consulta 4/4 verificada con el gateway QA real desde Azure, sin crear citas. No se validó acceso desde un consumidor fuera de esta red privada ni se modificó el gateway productivo.
+
+### Candidato App Service externo QA
+
+Reutilizar el patrón OAuth probado de CIDEF MCP RAW: mismo cliente OAuth de ChatGPT autorizado, aplicación de recurso exclusiva de Postventa con scope delegado `access_as_user` y token v2. No reutilizar la audiencia RAW/P4. El registro del recurso y el consentimiento/preautorización se realizan por operador autorizado, sin crear usuarios, DB, roles Azure ni credenciales de deploy. Debe registrarse el callback específico que entrega ChatGPT sin quitar los anteriores.
+
+Configurar en GitHub environment QA las variables `MCP_ENTRA_RESOURCE_APP_ID`, `MCP_ENTRA_OAUTH_CLIENT_ID` y `MCP_ENTRA_ALLOWED_OBJECT_ID` (identificador del único usuario autorizado; no publicar datos personales en Git). Los secretos QA/gateway/OIDC ya existentes se conservan. App Service reutiliza el plan Linux B1 `cidef-web-plan` en rg-cidef-prod. En Deploy QA marcar solamente `appservice_qa`. El workflow comprueba plan y tag de alcance, configura OAuth antes de publicar el ZIP, HTTPS y Always On; no cambia Container App ni producción. Si faltan variables o preflight, falla sin desplegar. Comprueba health, metadata y 401 sin token y con token inválido; la aceptación real por Ornella en ChatGPT sigue pendiente hasta que ella autorice el cliente.
+   
+ChatGPT: OAuth cliente definido por usuario, Client ID del cliente existente, autenticación token none, PKCE S256 y OIDC, scope `api://<RESOURCE_APP_ID>/access_as_user`, openid, profile, offline_access. Si Entra rechaza resource HTTPS, configurar el recurso OAuth `api://<RESOURCE_APP_ID>` como en MCP RAW. El endpoint MCP es el HTTPS real de la App Service, ver salida del Action. Probar con datos sintéticos QA: descubrimiento 10 herramientas, cadena funcional 4/4, rechazo de otro usuario y token de otro recurso. No usar gateway de producción. Candidato sin ejecutar ni registrar aplicaciones Entra desde este cambio.

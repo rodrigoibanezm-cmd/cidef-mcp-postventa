@@ -7,11 +7,17 @@ on:
         type: boolean
         required: true
         default: false
+      appservice_qa:
+        description: 'Deploy protected QA App Service (external Entra OAuth); leave provision_qa unchecked'
+        type: boolean
+        required: true
+        default: false
 permissions:
   contents: read
   id-token: write
 jobs:
   deploy:
+    if: ${{ !inputs.appservice_qa }}
     environment: QA
     runs-on: ${{ inputs.provision_qa && 'ubuntu-latest' || vars.QA_DEPLOY_RUNNER || 'ubuntu-latest' }}
     concurrency: cidef-mcp-postventa-qa
@@ -95,7 +101,7 @@ jobs:
             --ingress internal --target-port 3000 --transport auto --revisions-mode single \
             --cpu 0.25 --memory 0.5Gi --min-replicas 0 --max-replicas 1 \
             --secrets "postventa-api-url=$QA_URL" "postventa-api-key=$QA_KEY" \
-            --env-vars "POSTVENTA_API_URL=secretref:postventa-api-url" "POSTVENTA_API_KEY=secretref:postventa-api-key" "PORT=3000" \
+            --env-vars "POSTVENTA_API_URL=secretref:postventa-api-url" "POSTVENTA_API_KEY=secretref:postventa-api-key" "PORT=3000" "POSTVENTA_AUTH_MODE=private" \
             --tags cidef-purpose=postventa-qa --only-show-errors --output none
           # ARM state and private ingress are verified; this is not a remote functional test.
           az containerapp show -g "$RG" -n "$APP" --only-show-errors -o json | python3 -c 'import json,sys; a=json.load(sys.stdin); p=a["properties"]; i=p["configuration"]["ingress"]; t=p["template"]; c=t["containers"][0]; e={v["name"]:v.get("secretRef") for v in c.get("env",[])}; assert p.get("provisioningState")=="Succeeded" and i.get("external") is False and i.get("targetPort")==3000 and i.get("allowInsecure") is not True and c["image"]==sys.argv[1] and e.get("POSTVENTA_API_URL")=="postventa-api-url" and e.get("POSTVENTA_API_KEY")=="postventa-api-key" and t["scale"]["minReplicas"]==0 and t["scale"]["maxReplicas"]==1; print("QA_PRIVATE_APP_PROVISIONED; remote MCP validation pending")' "$IMAGE"
@@ -105,7 +111,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          az containerapp update -g "$RG" -n "$APP" --image "$IMAGE" --only-show-errors --query properties.latestRevisionName -o tsv
+          az containerapp update -g "$RG" -n "$APP" --image "$IMAGE" --set-env-vars POSTVENTA_AUTH_MODE=private --only-show-errors --query properties.latestRevisionName -o tsv
           HOST=$(az containerapp show -g "$RG" -n "$APP" --query properties.configuration.ingress.fqdn -o tsv --only-show-errors)
           curl --fail --retry 8 --retry-delay 5 "https://$HOST/healthz"
           curl --fail --silent --show-error -X POST "https://$HOST/mcp" \
@@ -116,3 +122,82 @@ jobs:
             -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
             -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"Consulta_Region","arguments":{}}}' \
             | node -e 'let s="";process.stdin.on("data",d=>s+=d);process.stdin.on("end",()=>{const r=JSON.parse(s).result;if(r?.isError)process.exit(1);const raw=JSON.parse(r?.content?.[0]?.text||"null");const rows=Array.isArray(raw)?raw:[raw];if(!rows.some(x=>String(x?.Codigo)==="13"&&String(x?.Estado)!=="0"))process.exit(1);console.log("MCP_QA_REGION_OK")})'
+
+  appservice:
+    if: ${{ inputs.appservice_qa }}
+    environment: QA
+    runs-on: ubuntu-latest
+    concurrency: cidef-mcp-postventa-qa
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - name: Test candidate before Azure
+        run: npm ci && npm run check && npm test
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Create or update only protected QA App Service
+        env:
+          PROVISION_ACA: ${{ inputs.provision_qa }}
+          QA_URL: ${{ secrets.POSTVENTA_API_URL }}
+          QA_KEY: ${{ secrets.POSTVENTA_API_KEY }}
+          TENANT: ${{ secrets.AZURE_TENANT_ID }}
+          RESOURCE: ${{ vars.MCP_ENTRA_RESOURCE_APP_ID }}
+          CLIENT: ${{ vars.MCP_ENTRA_OAUTH_CLIENT_ID }}
+          ALLOWED_USER: ${{ vars.MCP_ENTRA_ALLOWED_OBJECT_ID }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/main && "$PROVISION_ACA" == false ]]
+          [[ "$QA_URL" == "https://testing.in-touchcrm.cl/api/cidef/bot/api_agendamiento.php" && -n "$QA_KEY" ]]
+          GUID='^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$'
+          for value in "$TENANT" "$RESOURCE" "$CLIENT" "$ALLOWED_USER"; do [[ "$value" =~ $GUID ]] || { echo "::error::Missing QA Entra configuration"; exit 1; }; done
+          [[ "$RESOURCE" != "$CLIENT" ]]
+          RG=rg-cidef-prod; PLAN=cidef-web-plan; APP=cidef-mcp-postventa
+          PLAN_JSON=$(az appservice plan show -g "$RG" -n "$PLAN" -o json --only-show-errors)
+          PLAN_ID=$(jq -er '.id' <<< "$PLAN_JSON")
+          jq -e '.reserved == true and .sku.name == "B1"' <<< "$PLAN_JSON" >/dev/null
+          FOUND=$(az webapp list -g "$RG" --query "[?name=='$APP'] | length(@)" -o tsv --only-show-errors)
+          if [[ "$FOUND" == 0 ]]; then
+            RUNTIME=$(az webapp list-runtimes --os linux -o tsv | grep -im1 '^NODE:22')
+            [[ -n "$RUNTIME" ]]
+            az webapp create -g "$RG" -p "$PLAN_ID" -n "$APP" --runtime "$RUNTIME" \
+              --https-only true --min-tls-version 1.2 --basic-auth Disabled \
+              --tags cidef-purpose=postventa-appservice-qa --only-show-errors -o none
+          else
+            [[ "$FOUND" == 1 ]]
+          fi
+          SITE=$(az webapp show -g "$RG" -n "$APP" --only-show-errors -o json)
+          jq -e --arg plan "$PLAN_ID" '.tags["cidef-purpose"] == "postventa-appservice-qa" and (.serverFarmId|ascii_downcase) == ($plan|ascii_downcase)' <<< "$SITE" >/dev/null
+          HOST=$(jq -er '.defaultHostName' <<< "$SITE")
+          [[ "$HOST" == *.azurewebsites.net ]]
+          az webapp config set -g "$RG" -n "$APP" --always-on true --startup-file "npm start" --min-tls-version 1.2 --only-show-errors -o none
+          az webapp update -g "$RG" -n "$APP" --https-only true --only-show-errors -o none
+          az webapp config appsettings set -g "$RG" -n "$APP" --settings \
+            "POSTVENTA_AUTH_MODE=entra" "MCP_ENTRA_TENANT_ID=$TENANT" "MCP_ENTRA_CLIENT_ID=$RESOURCE" \
+            "MCP_ENTRA_OAUTH_CLIENT_ID=$CLIENT" "MCP_ENTRA_ALLOWED_OBJECT_ID=$ALLOWED_USER" "MCP_PUBLIC_URL=https://$HOST" \
+            "POSTVENTA_API_URL=$QA_URL" "POSTVENTA_API_KEY=$QA_KEY" "SCM_DO_BUILD_DURING_DEPLOYMENT=false" \
+            --only-show-errors -o none
+          npm prune --omit=dev --ignore-scripts
+          zip -q -r "$RUNNER_TEMP/postventa.zip" package.json package-lock.json src node_modules
+          az webapp deploy -g "$RG" -n "$APP" --src-path "$RUNNER_TEMP/postventa.zip" --type zip --only-show-errors -o none
+          echo "MCP_HOST=$HOST" >> "$GITHUB_ENV"
+      - name: Verify HTTPS and fail-closed OAuth
+        env:
+          RESOURCE: ${{ vars.MCP_ENTRA_RESOURCE_APP_ID }}
+        run: |
+          set -euo pipefail
+          curl -fsS --retry 12 --retry-delay 5 --retry-all-errors --max-time 20 "https://$MCP_HOST/healthz" | jq -e '.status=="ok"' >/dev/null
+          curl -fsS "https://$MCP_HOST/.well-known/oauth-protected-resource" | jq -e --arg url "https://$MCP_HOST/mcp" --arg scope "api://$RESOURCE/access_as_user" '.resource==$url and (.scopes_supported|index($scope))!=null' >/dev/null
+          for auth in '' 'Bearer invalid'; do
+            STATUS=$(curl -sS -o /dev/null -D "$RUNNER_TEMP/challenge" -w '%{http_code}' -X POST "https://$MCP_HOST/mcp" \
+              -H "Authorization: $auth" -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+              -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}')
+            [[ "$STATUS" == 401 ]] && grep -qi 'www-authenticate:.*resource_metadata=' "$RUNNER_TEMP/challenge"
+          done
+          echo "Protected QA MCP: https://$MCP_HOST/mcp. No-token and invalid-token rejection verified; real authorized consumer pending." >> "$GITHUB_STEP_SUMMARY"
