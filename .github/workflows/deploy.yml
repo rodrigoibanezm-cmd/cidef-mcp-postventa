@@ -153,29 +153,31 @@ jobs:
           ALLOWED_USER: ${{ secrets.MCP_ENTRA_ALLOWED_OBJECT_ID }}
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF" == refs/heads/main && "$PROVISION_ACA" == false ]]
-          [[ "$QA_URL" == "https://testing.in-touchcrm.cl/api/cidef/bot/api_agendamiento.php" && -n "$QA_KEY" ]]
+          [[ "$GITHUB_REF" == refs/heads/main && "$PROVISION_ACA" == false ]] || { echo "::error::Use main and only appservice_qa"; exit 1; }
+          [[ "$QA_URL" == "https://testing.in-touchcrm.cl/api/cidef/bot/api_agendamiento.php" && -n "$QA_KEY" ]] || { echo "::error::QA gateway configuration invalid"; exit 1; }
           GUID='^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$'
           for value in "$TENANT" "$RESOURCE" "$CLIENT" "$ALLOWED_USER"; do [[ "$value" =~ $GUID ]] || { echo "::error::Missing QA Entra configuration"; exit 1; }; done
-          [[ "$RESOURCE" != "$CLIENT" ]]
+          [[ "$RESOURCE" != "$CLIENT" ]] || { echo "::error::Resource and OAuth client must be separate"; exit 1; }
           RG=rg-cidef-prod; PLAN=cidef-web-plan; APP=cidef-mcp-postventa
-          PLAN_JSON=$(az appservice plan show -g "$RG" -n "$PLAN" -o json --only-show-errors)
-          PLAN_ID=$(jq -er '.id' <<< "$PLAN_JSON")
-          jq -e '.reserved == true and .sku.name == "B1"' <<< "$PLAN_JSON" >/dev/null
+          PLAN_JSON=$(az appservice plan list -g "$RG" --query "[?name=='$PLAN']" -o json --only-show-errors)
+          jq -e 'length == 1 and .[0].reserved == true and .[0].sku.name == "B1"' <<< "$PLAN_JSON" >/dev/null || { echo "::error::Expected existing Linux B1 plan not found"; exit 1; }
+          PLAN_ID=$(jq -er '.[0].id' <<< "$PLAN_JSON")
+          echo "APP_SERVICE_PLAN_VERIFIED"
           FOUND=$(az webapp list -g "$RG" --query "[?name=='$APP'] | length(@)" -o tsv --only-show-errors)
           if [[ "$FOUND" == 0 ]]; then
-            RUNTIME=$(az webapp list-runtimes --os linux -o tsv | grep -im1 '^NODE:22')
-            [[ -n "$RUNTIME" ]]
+            RUNTIME=$(az webapp list-runtimes --os linux -o tsv | awk '$1=="NODE:22-lts" {v=$1} END{if(!v) exit 1;print v}') || { echo "::error::Node 22 LTS not available"; exit 1; }
+            echo "RUNTIME_VERIFIED: $RUNTIME"
             az webapp create -g "$RG" -p "$PLAN_ID" -n "$APP" --runtime "$RUNTIME" \
               --https-only true --min-tls-version 1.2 --basic-auth Disabled \
               --tags cidef-purpose=postventa-appservice-qa --only-show-errors -o none
           else
-            [[ "$FOUND" == 1 ]]
+            [[ "$FOUND" == 1 ]] || { echo "::error::Ambiguous App Service name"; exit 1; }
           fi
           SITE=$(az webapp show -g "$RG" -n "$APP" --only-show-errors -o json)
-          jq -e --arg plan "$PLAN_ID" '.tags["cidef-purpose"] == "postventa-appservice-qa" and (.serverFarmId|ascii_downcase) == ($plan|ascii_downcase)' <<< "$SITE" >/dev/null
+          jq -e --arg plan "$PLAN_ID" '.tags["cidef-purpose"] == "postventa-appservice-qa" and (.serverFarmId|ascii_downcase) == ($plan|ascii_downcase)' <<< "$SITE" >/dev/null || { echo "::error::App Service ownership tag or plan mismatch"; exit 1; }
+          echo "APP_SERVICE_SCOPE_VERIFIED"
           HOST=$(jq -er '.defaultHostName' <<< "$SITE")
-          [[ "$HOST" == *.azurewebsites.net ]]
+          [[ "$HOST" == *.azurewebsites.net ]] || { echo "::error::Unexpected App Service hostname"; exit 1; }
           az webapp config set -g "$RG" -n "$APP" --always-on true --startup-file "npm start" --min-tls-version 1.2 --only-show-errors -o none
           az webapp update -g "$RG" -n "$APP" --https-only true --only-show-errors -o none
           az webapp config appsettings set -g "$RG" -n "$APP" --settings \
