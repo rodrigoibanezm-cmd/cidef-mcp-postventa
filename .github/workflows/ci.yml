@@ -15,3 +15,5 @@ jobs:
       - run: npm run check
       - run: npm test
       - run: docker build -t cidef-mcp-postventa:ci .
+      - name: Audit runtime dependencies for external exposure
+        run: npm audit --omit=dev --audit-level=high
