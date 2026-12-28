@@ -6,7 +6,7 @@ import {runQa,createQaQuery} from './qa-smoke.js';
 const entry=(Codigo,Nombre)=>({Codigo,Nombre});
 const noSlots=[{Estado:0,Descripcion:'Sin disponibilidad esta sucursal, última fecha consultada: fixture'}];
 const blocked=[{Estado:0,Descripcion:'fixture privado no imprimir'}];
-function fixture({noBranches=false, badAvailability=false, unknownPositive=false, noCatalog=false, fallback=false}={}) {
+function fixture({noBranches=false, badAvailability=false, unknownPositive=false, positive=false, malformedPositive=false, noCatalog=false, fallback=false}={}) {
   const calls=[];
   const query=async(op,args)=>{
     calls.push({op,args});
@@ -25,6 +25,8 @@ function fixture({noBranches=false, badAvailability=false, unknownPositive=false
       case 'Consulta_Dia_Disponible':
         assert.ok([777,778].includes(args.Sucursal));assert.equal(args.Fecha,'28-12-2026');
         if(op==='Consulta_Dia_Disponible')assert.equal(args.N_Dias,9);
+        if (positive) return op==='Consulta_Dia_Disponible'?[{Hora:'29-12-2026'},{Hora:'05-01-2027'}]:[{Hora:'08:30'},{Hora:'12:30'}];
+        if (malformedPositive) return op==='Consulta_Dia_Disponible'?[{Hora:'31-02-2026'}]:[{Hora:'25:00'}];
         return unknownPositive?[{Descripcion:"fixture unknown"}]:badAvailability||(fallback&&args.Sucursal===777)?blocked:noSlots;
       default: assert.fail('unexpected operation');
     }
@@ -103,4 +105,20 @@ test('QA comparison follows valid string catalog if numeric fails',async()=>{
   const result=await runQa({query:async(op,args)=>op==='Consulta_Comuna'?(typeof args.Region==='string'?[entry(556,'Comuna fixture')]:blocked):query(op,args),rut:'11111111-1',dealer:'dealer-fixture',tipoServicio:2,nDias:9,fecha:'28-12-2026',compareRegionTypes:true,log:(...a)=>logs.push(a.join(' '))});
   assert.equal(result.success,true);
   assert.ok(logs.some(x=>x.includes('numeric_valid=0 string_valid=1')));
+});
+
+test('provider-confirmed QA Hora shapes certify times and available dates',async()=>{
+  const {result}=await execute({positive:true});
+  assert.equal(result.success,true);
+  assert.equal(result.transportPassed,10);
+  assert.equal(result.functionalPassed,4);
+  assert.equal(result.statuses.Consulta_Disponibilidad,'CUPOS_VALIDOS');
+  assert.equal(result.statuses.Consulta_Dia_Disponible,'DIAS_VALIDOS');
+});
+test('malformed Hora and impossible dates cannot certify availability',async()=>{
+  const {result}=await execute({malformedPositive:true});
+  assert.equal(result.success,false);
+  assert.equal(result.functionalPassed,2);
+  assert.equal(result.statuses.Consulta_Disponibilidad,'RESPUESTA_SIN_CONTRATO_POSITIVO');
+  assert.equal(result.statuses.Consulta_Dia_Disponible,'RESPUESTA_SIN_CONTRATO_POSITIVO');
 });
