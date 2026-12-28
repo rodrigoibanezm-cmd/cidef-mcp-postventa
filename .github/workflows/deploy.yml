@@ -1,13 +1,21 @@
 name: Deploy QA
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      provision_qa:
+        description: 'Create missing QA app only (private ingress, no production gateway); leave unchecked for existing deploy'
+        type: boolean
+        required: true
+        default: false
 permissions:
   contents: read
   id-token: write
 jobs:
   deploy:
     environment: QA
-    runs-on: ${{ vars.QA_DEPLOY_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ inputs.provision_qa && 'ubuntu-latest' || vars.QA_DEPLOY_RUNNER || 'ubuntu-latest' }}
     concurrency: cidef-mcp-postventa-qa
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -20,22 +28,83 @@ jobs:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
           tenant-id: ${{ secrets.AZURE_TENANT_ID }}
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
-      - name: Build image and update preconfigured QA app
+      - name: Preflight existing CIDEF resources and approved QA scope
+        shell: bash
         env:
-          RG: ${{ vars.AZURE_RESOURCE_GROUP }}
-          ACR: ${{ vars.AZURE_ACR_NAME }}
+          RG: ${{ vars.AZURE_RESOURCE_GROUP || 'rg-cidef-prod' }}
+          ACA_ENV: ${{ vars.AZURE_CONTAINERAPPS_ENV || 'cidef-prod-env' }}
+          ACR: ${{ vars.AZURE_ACR_NAME || 'cidefprodacr' }}
+          QA_PULL_IDENTITY: ${{ vars.QA_ACR_PULL_IDENTITY || 'id-cidef-azure-pg-mcp' }}
+          PROVISION: ${{ inputs.provision_qa }}
           QA_DEPLOY_RUNNER: ${{ vars.QA_DEPLOY_RUNNER }}
+          QA_URL: ${{ secrets.POSTVENTA_API_URL }}
+          QA_KEY: ${{ secrets.POSTVENTA_API_KEY }}
         run: |
           set -euo pipefail
-          test -n "$QA_DEPLOY_RUNNER" || { echo "QA_DEPLOY_RUNNER must have private network access"; exit 1; }
           APP=cidef-mcp-postventa
-          az containerapp show -g "$RG" -n "$APP" --query name -o tsv --only-show-errors
-          test "$(az containerapp show -g "$RG" -n "$APP" --query properties.configuration.ingress.external -o tsv --only-show-errors)" = false
-          REGISTRY=$(az acr show -n "$ACR" --query loginServer -o tsv --only-show-errors)
+          [[ "$GITHUB_REF" == refs/heads/main ]]
+          [[ "$QA_URL" == "https://testing.in-touchcrm.cl/api/cidef/bot/api_agendamiento.php" && -n "$QA_KEY" ]] || { echo "::error::Valid QA gateway configuration is required"; exit 1; }
+          if [[ "$PROVISION" != true && -z "$QA_DEPLOY_RUNNER" ]]; then
+            echo "::error::QA_DEPLOY_RUNNER must have access to the private MCP endpoint"; exit 1
+          fi
+          az extension add --name containerapp --upgrade --yes --only-show-errors
+          ACA_ENV_ID=$(az containerapp env show -g "$RG" -n "$ACA_ENV" --query id -o tsv --only-show-errors)
+          ACR_ID=$(az acr show -g "$RG" -n "$ACR" --query id -o tsv --only-show-errors)
+          REGISTRY=$(az acr show -g "$RG" -n "$ACR" --query loginServer -o tsv --only-show-errors)
+          [[ -n "$ACA_ENV_ID" && -n "$ACR_ID" && -n "$REGISTRY" ]] || { echo "::error::Existing Container Apps environment or ACR not found"; exit 1; }
+          FOUND=$(az containerapp list -g "$RG" --query "[?name=='$APP'] | length(@)" -o tsv --only-show-errors)
+          if [[ "$PROVISION" == true ]]; then
+            [[ "$FOUND" == 0 ]] || { echo "::error::QA app already exists; provision mode refuses to modify it"; exit 1; }
+            IDENTITY_ID=$(az identity show -g "$RG" -n "$QA_PULL_IDENTITY" --query id -o tsv --only-show-errors)
+            PRINCIPAL_ID=$(az identity show -g "$RG" -n "$QA_PULL_IDENTITY" --query principalId -o tsv --only-show-errors)
+            [[ -n "$IDENTITY_ID" && -n "$PRINCIPAL_ID" ]] || { echo "::error::Approved existing image-pull identity required"; exit 1; }
+            # Reuse only an identity already granted AcrPull at this registry;
+            # fail closed if it has other direct RBAC assignments. No new roles.
+            ASSIGNMENTS=$(az role assignment list --assignee-object-id "$PRINCIPAL_ID" --all --only-show-errors -o json)
+            python3 -c 'import json,sys; a=json.loads(sys.stdin.read()); scope=sys.argv[1].lower(); ok=bool(a) and all(v.get("roleDefinitionName")=="AcrPull" and v.get("scope","").lower()==scope for v in a); sys.exit(0 if ok else 1)' "$ACR_ID" <<< "$ASSIGNMENTS" || { echo "::error::Existing identity is not restricted to AcrPull on the selected ACR; no changes performed"; exit 1; }
+            echo "IDENTITY_ID=$IDENTITY_ID" >> "$GITHUB_ENV"
+          else
+            [[ "$FOUND" == 1 ]] || { echo "::error::Missing QA app; use provision_qa first"; exit 1; }
+            az containerapp show -g "$RG" -n "$APP" --only-show-errors -o json | python3 -c 'import json,sys; a=json.load(sys.stdin); p=a["properties"]; i=p["configuration"]["ingress"]; assert (a.get("tags") or {}).get("cidef-purpose")=="postventa-qa" and p.get("managedEnvironmentId","").lower()==sys.argv[1].lower() and i.get("external") is False and i.get("targetPort")==3000, "Unexpected existing app or ingress; refusing update"' "$ACA_ENV_ID"
+          fi
+          echo "RG=$RG" >> "$GITHUB_ENV"
+          echo "ACR=$ACR" >> "$GITHUB_ENV"
+          echo "ACA_ENV_ID=$ACA_ENV_ID" >> "$GITHUB_ENV"
+          echo "REGISTRY=$REGISTRY" >> "$GITHUB_ENV"
+          echo "APP=$APP" >> "$GITHUB_ENV"
+      - name: Build and publish commit addressed image
+        shell: bash
+        run: |
+          set -euo pipefail
           az acr login -n "$ACR" --only-show-errors
           IMAGE="$REGISTRY/$APP:$GITHUB_SHA"
           docker build -t "$IMAGE" .
           docker push "$IMAGE"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+      - name: Provision private QA app only
+        if: ${{ inputs.provision_qa }}
+        shell: bash
+        env:
+          QA_URL: ${{ secrets.POSTVENTA_API_URL }}
+          QA_KEY: ${{ secrets.POSTVENTA_API_KEY }}
+        run: |
+          set -euo pipefail
+          [[ "$(az containerapp list -g "$RG" --query "[?name=='$APP'] | length(@)" -o tsv --only-show-errors)" == 0 ]] || { echo "::error::QA app appeared since preflight; refusing to change it"; exit 1; }
+          az containerapp create -g "$RG" -n "$APP" --environment "$ACA_ENV_ID" \
+            --image "$IMAGE" --user-assigned "$IDENTITY_ID" --registry-server "$REGISTRY" --registry-identity "$IDENTITY_ID" \
+            --ingress internal --target-port 3000 --transport auto --revisions-mode single \
+            --cpu 0.25 --memory 0.5Gi --min-replicas 0 --max-replicas 1 \
+            --secrets "postventa-api-url=$QA_URL" "postventa-api-key=$QA_KEY" \
+            --env-vars "POSTVENTA_API_URL=secretref:postventa-api-url" "POSTVENTA_API_KEY=secretref:postventa-api-key" "PORT=3000" \
+            --tags cidef-purpose=postventa-qa --only-show-errors --output none
+          # ARM state and private ingress are verified; this is not a remote functional test.
+          az containerapp show -g "$RG" -n "$APP" --only-show-errors -o json | python3 -c 'import json,sys; a=json.load(sys.stdin); p=a["properties"]; i=p["configuration"]["ingress"]; t=p["template"]; c=t["containers"][0]; e={v["name"]:v.get("secretRef") for v in c.get("env",[])}; assert p.get("provisioningState")=="Succeeded" and i.get("external") is False and i.get("targetPort")==3000 and i.get("allowInsecure") is not True and c["image"]==sys.argv[1] and e.get("POSTVENTA_API_URL")=="postventa-api-url" and e.get("POSTVENTA_API_KEY")=="postventa-api-key" and t["scale"]["minReplicas"]==0 and t["scale"]["maxReplicas"]==1; print("QA_PRIVATE_APP_PROVISIONED; remote MCP validation pending")' "$IMAGE"
+          echo "QA app provisioned with private ingress; functional MCP validation pending." >> "$GITHUB_STEP_SUMMARY"
+      - name: Update existing private QA app
+        if: ${{ !inputs.provision_qa }}
+        shell: bash
+        run: |
+          set -euo pipefail
           az containerapp update -g "$RG" -n "$APP" --image "$IMAGE" --only-show-errors --query properties.latestRevisionName -o tsv
           HOST=$(az containerapp show -g "$RG" -n "$APP" --query properties.configuration.ingress.fqdn -o tsv --only-show-errors)
           curl --fail --retry 8 --retry-delay 5 "https://$HOST/healthz"
@@ -43,3 +112,7 @@ jobs:
             -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
             -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \
             | node -e 'let s="";process.stdin.on("data",d=>s+=d);process.stdin.on("end",()=>{const r=JSON.parse(s);if(r.result?.tools?.length!==10)process.exit(1)})'
+          curl --fail --silent --show-error -X POST "https://$HOST/mcp" \
+            -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
+            -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"Consulta_Region","arguments":{}}}' \
+            | node -e 'let s="";process.stdin.on("data",d=>s+=d);process.stdin.on("end",()=>{const r=JSON.parse(s).result;if(r?.isError)process.exit(1);const raw=JSON.parse(r?.content?.[0]?.text||"null");const rows=Array.isArray(raw)?raw:[raw];if(!rows.some(x=>String(x?.Codigo)==="13"&&String(x?.Estado)!=="0"))process.exit(1);console.log("MCP_QA_REGION_OK")})'
