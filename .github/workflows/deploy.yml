@@ -173,10 +173,10 @@ jobs:
           else
             [[ "$FOUND" == 1 ]] || { echo "::error::Ambiguous App Service name"; exit 1; }
           fi
-          SITE=$(az webapp show -g "$RG" -n "$APP" --only-show-errors -o json)
-          jq -e --arg plan "$PLAN_ID" '.tags["cidef-purpose"] == "postventa-appservice-qa" and (.serverFarmId|ascii_downcase) == ($plan|ascii_downcase)' <<< "$SITE" >/dev/null || { echo "::error::App Service ownership tag or plan mismatch"; exit 1; }
+          SITE=$(az resource show -g "$RG" -n "$APP" --resource-type Microsoft.Web/sites --only-show-errors -o json)
+          jq -e --arg plan "$PLAN_ID" '.tags["cidef-purpose"] == "postventa-appservice-qa" and (.properties.serverFarmId|ascii_downcase) == ($plan|ascii_downcase) and .properties.httpsOnly == true' <<< "$SITE" >/dev/null || { echo "::error::App Service ownership tag or plan mismatch"; exit 1; }
           echo "APP_SERVICE_SCOPE_VERIFIED"
-          HOST=$(jq -er '.defaultHostName' <<< "$SITE")
+          HOST=$(jq -er '.properties.defaultHostName' <<< "$SITE")
           [[ "$HOST" == *.azurewebsites.net ]] || { echo "::error::Unexpected App Service hostname"; exit 1; }
           az webapp config set -g "$RG" -n "$APP" --always-on true --startup-file "npm start" --min-tls-version 1.2 --only-show-errors -o none
           az webapp update -g "$RG" -n "$APP" --https-only true --only-show-errors -o none
