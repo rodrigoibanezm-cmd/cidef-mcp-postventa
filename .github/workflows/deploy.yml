@@ -148,9 +148,9 @@ jobs:
           QA_URL: ${{ secrets.POSTVENTA_API_URL }}
           QA_KEY: ${{ secrets.POSTVENTA_API_KEY }}
           TENANT: ${{ secrets.AZURE_TENANT_ID }}
-          RESOURCE: ${{ vars.MCP_ENTRA_RESOURCE_APP_ID }}
-          CLIENT: ${{ vars.MCP_ENTRA_OAUTH_CLIENT_ID }}
-          ALLOWED_USER: ${{ vars.MCP_ENTRA_ALLOWED_OBJECT_ID }}
+          RESOURCE: ${{ secrets.MCP_ENTRA_RESOURCE_APP_ID }}
+          CLIENT: ${{ secrets.MCP_ENTRA_OAUTH_CLIENT_ID }}
+          ALLOWED_USER: ${{ secrets.MCP_ENTRA_ALLOWED_OBJECT_ID }}
         run: |
           set -euo pipefail
           [[ "$GITHUB_REF" == refs/heads/main && "$PROVISION_ACA" == false ]]
@@ -189,7 +189,7 @@ jobs:
           echo "MCP_HOST=$HOST" >> "$GITHUB_ENV"
       - name: Verify HTTPS and fail-closed OAuth
         env:
-          RESOURCE: ${{ vars.MCP_ENTRA_RESOURCE_APP_ID }}
+          RESOURCE: ${{ secrets.MCP_ENTRA_RESOURCE_APP_ID }}
         run: |
           set -euo pipefail
           curl -fsS --retry 12 --retry-delay 5 --retry-all-errors --max-time 20 "https://$MCP_HOST/healthz" | jq -e '.status=="ok"' >/dev/null
